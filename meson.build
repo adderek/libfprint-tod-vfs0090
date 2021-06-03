@@ -17,6 +17,10 @@ udev_dep = dependency('udev')
 vfs009x_deps += libfprint_tod_dep
 vfs009x_deps += dependency('nss')
 vfs009x_deps += dependency('openssl')
+vfs009x_deps += dependency('gusb')
+vfs009x_deps += dependency('libfprint-2')
+vfs009x_deps += dependency('glib-2.0')
+
 
 vfs0090_deps += dependency('pixman-1')
 
