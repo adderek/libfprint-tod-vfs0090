@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <ctype.h>
+#include <linux/limits.h>
 #include <nss.h>
 #include <pk11pub.h>
 #include <sechash.h>
