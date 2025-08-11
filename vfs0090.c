@@ -319,6 +319,8 @@ async_read_from_usb (FpDevice *dev, FpiTransferType transfer_type,
                                        (guint8 *) buffer, buffer_size, NULL);
       break;
 
+    case FP_TRANSFER_NONE:
+    case FP_TRANSFER_CONTROL:
     default:
       g_assert_not_reached ();
     }
@@ -400,7 +402,7 @@ async_read_encrypted_callback (FpiUsbTransfer *transfer, FpDevice *dev,
   g_autofree VfsAsyncUsbEncryptedOperationData *enc_op = data;
   FpiDeviceVfs0090 *vdev = FPI_DEVICE_VFS0090 (dev);
 
-  enc_op->encrypted_data = g_memdup (vdev->buffer, vdev->buffer_length);
+  enc_op->encrypted_data = g_memdup2 (vdev->buffer, vdev->buffer_length);
   enc_op->encrypted_data_size = vdev->buffer_length;
 
   if (!error &&
@@ -1655,7 +1657,9 @@ restart_scan_or_deactivate (FpiDeviceVfs0090 *vdev)
 static gboolean
 vfs_device_supports_capture (FpDevice *dev)
 {
-  if (!fp_device_supports_capture (dev))
+  FpDeviceFeature features = fp_device_get_features (dev);
+  
+  if (!(features & FP_DEVICE_FEATURE_CAPTURE))
     return FALSE;
 
   return fpi_device_get_driver_data (dev) == FPI_DEVICE_ACTION_CAPTURE;
@@ -1939,6 +1943,14 @@ handle_db_match_reply (FpiDeviceVfs0090 *vdev, FpiMatchResult result)
         break;
       }
 
+    case FPI_DEVICE_ACTION_NONE:
+    case FPI_DEVICE_ACTION_PROBE:
+    case FPI_DEVICE_ACTION_OPEN:
+    case FPI_DEVICE_ACTION_CLOSE:
+    case FPI_DEVICE_ACTION_CAPTURE:
+    case FPI_DEVICE_ACTION_LIST:
+    case FPI_DEVICE_ACTION_DELETE:
+    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
     default:
       g_assert_not_reached ();
     }
@@ -2220,6 +2232,14 @@ minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data
         break;
       }
 
+    case FPI_DEVICE_ACTION_NONE:
+    case FPI_DEVICE_ACTION_PROBE:
+    case FPI_DEVICE_ACTION_OPEN:
+    case FPI_DEVICE_ACTION_CLOSE:
+    case FPI_DEVICE_ACTION_CAPTURE:
+    case FPI_DEVICE_ACTION_LIST:
+    case FPI_DEVICE_ACTION_DELETE:
+    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
     default:
       g_assert_not_reached ();
     }
@@ -2238,7 +2258,7 @@ finger_image_submit (FpDevice         *dev,
   img->flags = FPI_IMAGE_H_FLIPPED;
   memcpy (img->data, imgdown->image, VFS_IMAGE_SIZE * VFS_IMAGE_SIZE);
 
-#if HAVE_PIXMAN
+#ifdef HAVE_PIXMAN
   if (VFS_IMAGE_RESCALE > 1)
     {
       g_autoptr(FpImage) resized = NULL;
@@ -2365,6 +2385,14 @@ use_database_matching (FpDevice *dev)
         return FALSE;
       }
 
+    case FPI_DEVICE_ACTION_NONE:
+    case FPI_DEVICE_ACTION_PROBE:
+    case FPI_DEVICE_ACTION_OPEN:
+    case FPI_DEVICE_ACTION_CLOSE:
+    case FPI_DEVICE_ACTION_CAPTURE:
+    case FPI_DEVICE_ACTION_LIST:
+    case FPI_DEVICE_ACTION_DELETE:
+    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
     default:
       return FALSE;
     }
@@ -2506,6 +2534,14 @@ report_retry_error (FpDevice *dev, FpDeviceRetry retry)
       fpi_device_identify_report (dev, NULL, NULL, error);
       break;
 
+    case FPI_DEVICE_ACTION_NONE:
+    case FPI_DEVICE_ACTION_PROBE:
+    case FPI_DEVICE_ACTION_OPEN:
+    case FPI_DEVICE_ACTION_CLOSE:
+    case FPI_DEVICE_ACTION_CAPTURE:
+    case FPI_DEVICE_ACTION_LIST:
+    case FPI_DEVICE_ACTION_DELETE:
+    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
     default:
       fpi_device_action_error (dev, error);
     }
@@ -2914,6 +2950,12 @@ dev_deactivate_callback (FpiSsm *ssm, FpDevice *dev, GError *error)
           fpi_device_identify_complete (dev, NULL);
           break;
 
+        case FPI_DEVICE_ACTION_PROBE:
+        case FPI_DEVICE_ACTION_OPEN:
+        case FPI_DEVICE_ACTION_CLOSE:
+        case FPI_DEVICE_ACTION_LIST:
+        case FPI_DEVICE_ACTION_DELETE:
+        case FPI_DEVICE_ACTION_CLEAR_STORAGE:
         default:
           g_assert_not_reached ();
         }
