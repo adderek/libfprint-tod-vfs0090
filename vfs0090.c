@@ -20,18 +20,31 @@
 
 #define FP_COMPONENT "vfs009x"
 
+/* Only allow the OpenSSL 3 API, no deprecated / 1.1 compatibility symbols */
+#ifndef OPENSSL_API_COMPAT
+#define OPENSSL_API_COMPAT 30000
+#endif
+#ifndef OPENSSL_NO_DEPRECATED
+#define OPENSSL_NO_DEPRECATED
+#endif
+
 #include "drivers_api.h"
 
 #include <errno.h>
 #include <ctype.h>
 #include <linux/limits.h>
-#include <nss.h>
-#include <pk11pub.h>
-#include <sechash.h>
+#include <openssl/opensslv.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
-#include <openssl/ec.h>
 #include <openssl/evp.h>
-#include <openssl/ssl.h>
+#include <openssl/param_build.h>
+#include <openssl/rand.h>
+
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#error "This driver requires OpenSSL >= 3.0"
+#endif
 
 #include "vfs0090.h"
 
@@ -40,6 +53,11 @@
 #define EP_OUT (1 | FPI_USB_ENDPOINT_OUT)
 #define VFS0090_TRANSFER_TYPE_INTERRUPT 3 /* Matches LIBUSB_TRANSFER_TYPE_INTERRUPT */
 #define EP_INTERRUPT (VFS0090_TRANSFER_TYPE_INTERRUPT | FPI_USB_ENDPOINT_IN)
+
+#define VFS_SHA256_DIGEST_SIZE 0x20
+#define VFS_EC_CURVE_NAME "prime256v1"
+#define VFS_EC_COORD_SIZE 0x20
+#define VFS_SIGN_MAX_ATTEMPTS 1000
 
 /* The main driver structure */
 struct _FpiDeviceVfs0090
@@ -77,11 +95,12 @@ fpi_tod_shared_driver_get_type (void)
 }
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (EVP_CIPHER_CTX, EVP_CIPHER_CTX_free);
-G_DEFINE_AUTOPTR_CLEANUP_FUNC (ECDSA_SIG, ECDSA_SIG_free);
-G_DEFINE_AUTOPTR_CLEANUP_FUNC (EC_KEY, EC_KEY_free);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (EVP_MD_CTX, EVP_MD_CTX_free);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (EVP_PKEY, EVP_PKEY_free);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (EVP_PKEY_CTX, EVP_PKEY_CTX_free);
-G_DEFINE_AUTOPTR_CLEANUP_FUNC (BIGNUM, BN_free);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (OSSL_PARAM_BLD, OSSL_PARAM_BLD_free);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (OSSL_PARAM, OSSL_PARAM_free);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (BIGNUM, BN_clear_free);
 
 typedef struct _VfsInit
 {
@@ -159,6 +178,33 @@ static void
 print_hex (unsigned char *data, int len)
 {
   print_hex_gn (data, len, 1);
+}
+
+static const char *
+openssl_last_error_string (char *buf, size_t buf_len)
+{
+  ERR_error_string_n (ERR_peek_last_error (), buf, buf_len);
+  return buf;
+}
+
+static void
+openssl_log_error (const char *what)
+{
+  char buf[256];
+
+  fp_err ("%s, error: %lu, %s", what, ERR_peek_last_error (),
+          openssl_last_error_string (buf, sizeof (buf)));
+}
+
+static GError *
+openssl_error_new (const char *what)
+{
+  char buf[256];
+
+  return fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                   "%s, error: %lu, %s", what,
+                                   ERR_peek_last_error (),
+                                   openssl_last_error_string (buf, sizeof (buf)));
 }
 
 static void dev_deactivate (FpDevice *dev);
@@ -606,59 +652,20 @@ usb_operation_perform (const char *op, gboolean ret, FpDevice *dev, GError **err
   return ret;
 }
 
-/*
-   static gboolean openssl_operation(int ret, FpDevice *dev)
-   {
-        if (ret != TRUE) {
-                fp_err("OpenSSL operation failed: %d", ret);
-                error = fpi_device_error_new_msg FP_DEVICE_ERROR_GENERAL,
-                                                 (dev) {
-                        fpi_device_action_error(dev, error);
-                }
-                return FALSE;
-        }
-
-        return TRUE;
-   }
- */
-
-static PK11Context *
-hmac_make_context (const unsigned char *key_bytes, int key_len)
-{
-  PK11SymKey *pkKey;
-  CK_MECHANISM_TYPE hmacMech = CKM_SHA256_HMAC;
-  PK11SlotInfo *slot = PK11_GetBestSlot (hmacMech, NULL);
-
-  SECItem key;
-
-  key.type = siBuffer;
-  key.data = (unsigned char *) key_bytes;
-  key.len = key_len;
-
-  pkKey = PK11_ImportSymKey (slot, hmacMech, PK11_OriginUnwrap, CKA_SIGN, &key, NULL);
-
-  SECItem param = { .type = siBuffer, .data = NULL, .len = 0 };
-
-  PK11Context * context = PK11_CreateContextBySymKey (hmacMech, CKA_SIGN, pkKey, &param);
-  PK11_DigestBegin (context);
-  PK11_FreeSlot (slot);
-  PK11_FreeSymKey (pkKey);
-
-  return context;
-}
-
+/* HMAC-SHA256 using the OpenSSL 3 EVP_MAC API.
+ * Always returns a newly allocated buffer of VFS_SHA256_DIGEST_SIZE bytes. */
 static unsigned char *
-hmac_compute (const unsigned char *key, int key_len, unsigned char * data, int data_len)
+hmac_compute (const unsigned char *key, int key_len,
+              const unsigned char *data, int data_len)
 {
-  // XXX: REUSE CONTEXT HERE, don't create it all the times
-  PK11Context * context = hmac_make_context (key, key_len);
+  unsigned char *res = g_malloc0 (VFS_SHA256_DIGEST_SIZE);
+  size_t res_len = 0;
 
-  PK11_DigestOp (context, data, data_len);
-
-  unsigned int len = 0x20;
-  unsigned char *res = g_malloc (len);
-  PK11_DigestFinal (context, res, &len, len);
-  PK11_DestroyContext (context, PR_TRUE);
+  if (!EVP_Q_mac (NULL, "HMAC", NULL, "SHA256", NULL,
+                  key, key_len, data, data_len,
+                  res, VFS_SHA256_DIGEST_SIZE, &res_len) ||
+      res_len != VFS_SHA256_DIGEST_SIZE)
+    openssl_log_error ("HMAC-SHA256 computation failed");
 
   return res;
 }
@@ -689,16 +696,26 @@ mac_then_encrypt (unsigned char type, unsigned char *key_block, const unsigned c
   hmac = hmac_compute (key_block, 0x20, all_data, prefix_len + data_len);
   memcpy (all_data + prefix_len + data_len, hmac, 0x20);
 
+  *res_len = ((data_len + 16) / 16) * 16 + 0x30;
+  *res = g_malloc0 (*res_len);
+  memcpy (*res, iv, 0x10);
+  int written = 0, wr2 = 0, wr3 = 0;
+
   context = EVP_CIPHER_CTX_new ();
-  EVP_EncryptInit (context, EVP_aes_256_cbc (), key_block + 0x40, iv);
+  if (!context ||
+      !EVP_EncryptInit_ex (context, EVP_aes_256_cbc (), NULL, key_block + 0x40, iv))
+    {
+      openssl_log_error ("Failed to initialize EVP encrypt");
+      return;
+    }
+
   EVP_CIPHER_CTX_set_padding (context, 0);
 
-  *res_len = ((data_len + 16) / 16) * 16 + 0x30;
-  *res = g_malloc (*res_len);
-  memcpy (*res, iv, 0x10);
-  int written = 0, wr2, wr3 = 0;
-
-  EVP_EncryptUpdate (context, *res + 0x10, &written, all_data + prefix_len, data_len + 0x20);
+  if (!EVP_EncryptUpdate (context, *res + 0x10, &written, all_data + prefix_len, data_len + 0x20))
+    {
+      openssl_log_error ("EVP encrypt failed");
+      return;
+    }
 
   int pad_len = *res_len - (0x30 + data_len);
   if (pad_len == 0)
@@ -706,9 +723,18 @@ mac_then_encrypt (unsigned char type, unsigned char *key_block, const unsigned c
   pad = g_malloc (pad_len);
   memset (pad, pad_len - 1, pad_len);
 
-  EVP_EncryptUpdate (context, *res + 0x10 + written, &wr3, pad, pad_len);
+  if (!EVP_EncryptUpdate (context, *res + 0x10 + written, &wr3, pad, pad_len))
+    {
+      openssl_log_error ("EVP encrypt (padding) failed");
+      return;
+    }
 
-  EVP_EncryptFinal (context, *res + 0x10 + written + wr3, &wr2);
+  if (!EVP_EncryptFinal_ex (context, *res + 0x10 + written + wr3, &wr2))
+    {
+      openssl_log_error ("EVP encrypt final failed");
+      return;
+    }
+
   *res_len = written + wr2 + wr3 + 0x10;
 }
 
@@ -749,7 +775,7 @@ tls_decrypt (FpDevice *dev,
 
   int buff_len = buffer_size - 5;
   int out_len = buff_len - 0x10;
-  int tlen1 = 0, tlen2;
+  int tlen1 = 0, tlen2 = 0;
 
   g_return_val_if_fail (buffer != NULL, FALSE);
   g_return_val_if_fail (buffer_size > 0, FALSE);
@@ -759,10 +785,10 @@ tls_decrypt (FpDevice *dev,
   *output_len = 0;
 
   context = EVP_CIPHER_CTX_new ();
-  if (!EVP_DecryptInit (context, EVP_aes_256_cbc (), vdev->key_block + 0x60, buffer))
+  if (!context ||
+      !EVP_DecryptInit_ex (context, EVP_aes_256_cbc (), NULL, vdev->key_block + 0x60, buffer))
     {
-      fp_err ("Decryption failed, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Decryption failed");
       return FALSE;
     }
 
@@ -770,15 +796,13 @@ tls_decrypt (FpDevice *dev,
 
   if (!EVP_DecryptUpdate (context, output_buffer, &tlen1, buffer + 0x10, out_len))
     {
-      fp_err ("Decryption failed, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Decryption failed");
       return FALSE;
     }
 
-  if (!EVP_DecryptFinal (context, output_buffer + tlen1, &tlen2))
+  if (!EVP_DecryptFinal_ex (context, output_buffer + tlen1, &tlen2))
     {
-      fp_err ("Decryption failed, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Decryption failed");
       return FALSE;
     }
 
@@ -942,17 +966,17 @@ reverse_mem (unsigned char * data, int size)
 static gboolean
 initialize_ecdsa_key (VfsInit *vinit, unsigned char *enc_data, int res_len)
 {
-  int tlen1 = 0, tlen2;
+  int tlen1 = 0, tlen2 = 0;
   g_autofree unsigned char *res = NULL;
 
   g_autoptr(EVP_CIPHER_CTX) context = NULL;
 
   context = EVP_CIPHER_CTX_new ();
 
-  if (!EVP_DecryptInit (context, EVP_aes_256_cbc (), vinit->masterkey_aes, enc_data))
+  if (!context ||
+      !EVP_DecryptInit_ex (context, EVP_aes_256_cbc (), NULL, vinit->masterkey_aes, enc_data))
     {
-      fp_err ("Failed to initialize EVP decrypt, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Failed to initialize EVP decrypt");
       return FALSE;
     }
 
@@ -961,15 +985,13 @@ initialize_ecdsa_key (VfsInit *vinit, unsigned char *enc_data, int res_len)
 
   if (!EVP_DecryptUpdate (context, res, &tlen1, enc_data + 0x10, res_len))
     {
-      fp_err ("Failed to EVP decrypt, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Failed to EVP decrypt");
       return FALSE;
     }
 
-  if (!EVP_DecryptFinal (context, res + tlen1, &tlen2))
+  if (!EVP_DecryptFinal_ex (context, res + tlen1, &tlen2))
     {
-      fp_err ("EVP Final decrypt failed, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("EVP Final decrypt failed");
       return FALSE;
     }
 
@@ -999,40 +1021,80 @@ make_ecdsa_key (VfsInit *vinit, unsigned char *data)
   return TRUE;
 }
 
-static EC_KEY *
+/*
+ * Loads a P-256 key from raw big-endian data laid out as:
+ *   X (32 bytes) | Y (32 bytes) [ | D (32 bytes) if is_private ]
+ */
+static EVP_PKEY *
 load_key (const unsigned char *data, gboolean is_private)
 {
-  g_autoptr(BIGNUM) x = NULL;
-  g_autoptr(BIGNUM) y = NULL;
+  g_autoptr(OSSL_PARAM_BLD) param_bld = NULL;
+  g_autoptr(OSSL_PARAM) params = NULL;
+  g_autoptr(EVP_PKEY_CTX) ctx = NULL;
+  g_autoptr(EVP_PKEY_CTX) check_ctx = NULL;
+  g_autoptr(EVP_PKEY) key = NULL;
   g_autoptr(BIGNUM) d = NULL;
-  g_autoptr(EC_KEY) key = NULL;
+  unsigned char pub_point[1 + 2 * VFS_EC_COORD_SIZE];
+  int check_ret;
 
-  x = BN_bin2bn (data, 0x20, NULL);
-  y = BN_bin2bn (data + 0x20, 0x20, NULL);
-  key = EC_KEY_new_by_curve_name (NID_X9_62_prime256v1);
+  /* Uncompressed EC point: 0x04 || X || Y */
+  pub_point[0] = 0x04;
+  memcpy (pub_point + 1, data, 2 * VFS_EC_COORD_SIZE);
 
-  if (!EC_KEY_set_public_key_affine_coordinates (key, x, y))
+  param_bld = OSSL_PARAM_BLD_new ();
+  if (!param_bld ||
+      !OSSL_PARAM_BLD_push_utf8_string (param_bld, OSSL_PKEY_PARAM_GROUP_NAME,
+                                        VFS_EC_CURVE_NAME, 0) ||
+      !OSSL_PARAM_BLD_push_octet_string (param_bld, OSSL_PKEY_PARAM_PUB_KEY,
+                                         pub_point, sizeof (pub_point)))
     {
-      fp_err ("Failed to set public key coordinates, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Failed to set public key parameters");
       return NULL;
     }
 
   if (is_private)
     {
-      d = BN_bin2bn (data + 0x40, 0x20, NULL);
-      if (!EC_KEY_set_private_key (key, d))
+      d = BN_bin2bn (data + 2 * VFS_EC_COORD_SIZE, VFS_EC_COORD_SIZE, NULL);
+      if (!d || !OSSL_PARAM_BLD_push_BN (param_bld, OSSL_PKEY_PARAM_PRIV_KEY, d))
         {
-          fp_err ("Failed to set private key, error: %lu, %s",
-                  ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+          openssl_log_error ("Failed to set private key parameter");
           return NULL;
         }
     }
 
-  if (!EC_KEY_check_key (key))
+  params = OSSL_PARAM_BLD_to_param (param_bld);
+  if (!params)
     {
-      fp_err ("Failed to check key, error: %lu, %s",
-              ERR_peek_last_error (), ERR_error_string (ERR_peek_last_error (), NULL));
+      openssl_log_error ("Failed to build key parameters");
+      return NULL;
+    }
+
+  ctx = EVP_PKEY_CTX_new_from_name (NULL, "EC", NULL);
+  if (!ctx ||
+      EVP_PKEY_fromdata_init (ctx) <= 0 ||
+      EVP_PKEY_fromdata (ctx, &key,
+                         is_private ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY,
+                         params) <= 0)
+    {
+      openssl_log_error ("Failed to create EC key");
+      return NULL;
+    }
+
+  check_ctx = EVP_PKEY_CTX_new_from_pkey (NULL, key, NULL);
+  if (!check_ctx)
+    {
+      openssl_log_error ("Failed to create key check context");
+      return NULL;
+    }
+
+  if (is_private)
+    check_ret = EVP_PKEY_check (check_ctx);
+  else
+    check_ret = EVP_PKEY_public_check (check_ctx);
+
+  if (check_ret != 1)
+    {
+      openssl_log_error ("Failed to check key");
       return NULL;
     }
 
@@ -1042,42 +1104,69 @@ load_key (const unsigned char *data, gboolean is_private)
 static void
 fill_buffer_with_random (unsigned char *buffer, int size)
 {
-  int i;
+  if (RAND_bytes (buffer, size) != 1)
+    {
+      openssl_log_error ("RAND_bytes failed, falling back to GLib PRNG");
 
-  srand (time (NULL));
-
-  for (i = 0; i < size; ++i)
-    buffer[i] = rand () % 0x100;
+      for (int i = 0; i < size; ++i)
+        buffer[i] = g_random_int_range (0, 0x100);
+    }
 }
 
+/* Signs a pre-hashed digest with ECDSA, producing a DER-encoded signature
+ * of exactly VFS_ECDSA_SIGNATURE_SIZE bytes (as the device requires). */
 static unsigned char *
-sign2 (EC_KEY * key, unsigned char *data, int data_len)
+sign2 (EVP_PKEY *key, const unsigned char *data, int data_len)
 {
-  int len = 0;
-  unsigned char *res = NULL;
+  g_autoptr(EVP_PKEY_CTX) ctx = NULL;
+  g_autofree unsigned char *res = NULL;
+  size_t len = 0;
+  int attempts = 0;
+
+  ctx = EVP_PKEY_CTX_new_from_pkey (NULL, key, NULL);
+  if (!ctx || EVP_PKEY_sign_init (ctx) <= 0)
+    {
+      openssl_log_error ("Failed to initialize ECDSA signing");
+      return NULL;
+    }
 
   do
     {
-      g_autoptr(ECDSA_SIG) sig = NULL;
+      size_t sig_len = 0;
 
-      sig = ECDSA_do_sign (data, data_len, key);
-      len = i2d_ECDSA_SIG (sig, NULL);
+      if (++attempts > VFS_SIGN_MAX_ATTEMPTS)
+        {
+          fp_err ("Failed to generate a signature of the expected size");
+          return NULL;
+        }
 
-      free (res);
-      res = g_malloc (len);
-      unsigned char *f = res;
-      i2d_ECDSA_SIG (sig, &f);
+      if (EVP_PKEY_sign (ctx, NULL, &sig_len, data, data_len) <= 0)
+        {
+          openssl_log_error ("Failed to get ECDSA signature size");
+          return NULL;
+        }
+
+      g_free (res);
+      res = g_malloc (sig_len);
+
+      if (EVP_PKEY_sign (ctx, res, &sig_len, data, data_len) <= 0)
+        {
+          openssl_log_error ("Failed to ECDSA sign");
+          return NULL;
+        }
+
+      len = sig_len;
     }
   while (len != VFS_ECDSA_SIGNATURE_SIZE);
 
-  return res;
+  return g_steal_pointer (&res);
 }
 
 typedef struct _VfsTlsHandshake
 {
   VfsInit       *vinit;
-  HASHContext   *tls_hash_context;
-  HASHContext   *tls_hash_context2;
+  EVP_MD_CTX    *tls_hash_context;
+  EVP_MD_CTX    *tls_hash_context2;
   unsigned char  read_buffer[VFS_USB_BUFFER_SIZE];
   unsigned char  client_random[0x20];
   unsigned char  master_secret[0x30];
@@ -1087,10 +1176,17 @@ typedef struct _VfsTlsHandshake
 static void
 tls_handshake_free (VfsTlsHandshake *tlshd)
 {
-  HASH_Destroy (tlshd->tls_hash_context);
-  HASH_Destroy (tlshd->tls_hash_context2);
+  g_clear_pointer (&tlshd->tls_hash_context, EVP_MD_CTX_free);
+  g_clear_pointer (&tlshd->tls_hash_context2, EVP_MD_CTX_free);
   g_clear_pointer (&tlshd->client_hello, g_free);
   g_free (tlshd);
+}
+
+static gboolean
+tls_hash_update_both (VfsTlsHandshake *tlshd, const unsigned char *data, size_t len)
+{
+  return EVP_DigestUpdate (tlshd->tls_hash_context, data, len) &&
+         EVP_DigestUpdate (tlshd->tls_hash_context2, data, len);
 }
 
 static void
@@ -1108,13 +1204,21 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
         time_t current_time;
         unsigned char *client_hello;
 
-        tlshd->tls_hash_context = HASH_Create (HASH_AlgSHA256);
-        tlshd->tls_hash_context2 = HASH_Create (HASH_AlgSHA256);
+        g_clear_pointer (&tlshd->tls_hash_context, EVP_MD_CTX_free);
+        g_clear_pointer (&tlshd->tls_hash_context2, EVP_MD_CTX_free);
+        tlshd->tls_hash_context = EVP_MD_CTX_new ();
+        tlshd->tls_hash_context2 = EVP_MD_CTX_new ();
 
-        HASH_Begin (tlshd->tls_hash_context);
-        HASH_Begin (tlshd->tls_hash_context2);
+        if (!tlshd->tls_hash_context || !tlshd->tls_hash_context2 ||
+            !EVP_DigestInit_ex (tlshd->tls_hash_context, EVP_sha256 (), NULL) ||
+            !EVP_DigestInit_ex (tlshd->tls_hash_context2, EVP_sha256 (), NULL))
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to initialize SHA-256 contexts"));
+            break;
+          }
 
         client_hello = g_malloc (G_N_ELEMENTS (TLS_CLIENT_HELLO));
+        g_clear_pointer (&tlshd->client_hello, g_free);
         tlshd->client_hello = client_hello;
 
         current_time = time (NULL);
@@ -1123,8 +1227,12 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
 
         memcpy (client_hello, TLS_CLIENT_HELLO, G_N_ELEMENTS (TLS_CLIENT_HELLO));
         memcpy (client_hello + 0xf, tlshd->client_random, G_N_ELEMENTS (tlshd->client_random));
-        HASH_Update (tlshd->tls_hash_context, client_hello + 0x09, 0x43);
-        HASH_Update (tlshd->tls_hash_context2, client_hello + 0x09, 0x43);
+
+        if (!tls_hash_update_both (tlshd, client_hello + 0x09, 0x43))
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to hash client hello"));
+            break;
+          }
 
         async_data_exchange (dev, DATA_EXCHANGE_PLAIN,
                              client_hello, G_N_ELEMENTS (TLS_CLIENT_HELLO),
@@ -1138,17 +1246,19 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
       {
         unsigned char server_random[0x40];
         unsigned char seed[0x40], expansion_seed[0x40];
-        size_t pre_master_secret_len;
+        size_t pre_master_secret_len = 0;
         g_autofree unsigned char *pre_master_secret = NULL;
-        g_autoptr(EC_KEY) priv_key = NULL;
-        g_autoptr(EC_KEY) pub_key = NULL;
+        g_autoptr(EVP_PKEY) priv_key = NULL;
+        g_autoptr(EVP_PKEY) pub_key = NULL;
         g_autoptr(EVP_PKEY_CTX) ctx = NULL;
-        g_autoptr(EVP_PKEY) priv = NULL;
-        g_autoptr(EVP_PKEY) pub = NULL;
 
         memcpy (server_random, tlshd->read_buffer + 0xb, G_N_ELEMENTS (server_random));
-        HASH_Update (tlshd->tls_hash_context, tlshd->read_buffer + 0x05, 0x3d);
-        HASH_Update (tlshd->tls_hash_context2, tlshd->read_buffer + 0x05, 0x3d);
+
+        if (!tls_hash_update_both (tlshd, tlshd->read_buffer + 0x05, 0x3d))
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to hash server hello"));
+            break;
+          }
 
         if (!(priv_key = load_key (PRIVKEY, TRUE)))
           {
@@ -1161,32 +1271,27 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
         if (!(pub_key = load_key (vinit->pubkey, FALSE)))
           {
             error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                              "Impossible to load private key");
+                                              "Impossible to load public key");
             fpi_ssm_mark_failed (ssm, error);
             break;
           }
 
-        priv = EVP_PKEY_new ();
-        EVP_PKEY_set1_EC_KEY (priv, priv_key);
-        pub = EVP_PKEY_new ();
-        EVP_PKEY_set1_EC_KEY (pub, pub_key);
+        ctx = EVP_PKEY_CTX_new_from_pkey (NULL, priv_key, NULL);
 
-        ctx = EVP_PKEY_CTX_new (priv, NULL);
-
-        EVP_PKEY_derive_init (ctx);
-        EVP_PKEY_derive_set_peer (ctx, pub);
-
-        EVP_PKEY_derive (ctx, NULL, &pre_master_secret_len);
+        if (!ctx ||
+            EVP_PKEY_derive_init (ctx) <= 0 ||
+            EVP_PKEY_derive_set_peer (ctx, pub_key) <= 0 ||
+            EVP_PKEY_derive (ctx, NULL, &pre_master_secret_len) <= 0)
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to initialize ECDH key derivation"));
+            break;
+          }
 
         pre_master_secret = g_malloc (pre_master_secret_len);
-        if (!ECDH_compute_key (pre_master_secret, pre_master_secret_len, EC_KEY_get0_public_key (pub_key), priv_key, NULL))
+
+        if (EVP_PKEY_derive (ctx, pre_master_secret, &pre_master_secret_len) <= 0)
           {
-            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                              "Failed to compute key, "
-                                              "error: %lu, %s",
-                                              ERR_peek_last_error (),
-                                              ERR_error_string (ERR_peek_last_error (), NULL));
-            fpi_ssm_mark_failed (ssm, error);
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to compute key"));
             break;
           }
 
@@ -1201,6 +1306,8 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
         TLS_PRF2 (tlshd->master_secret, G_N_ELEMENTS (tlshd->master_secret), "key expansion",
                   seed, G_N_ELEMENTS (seed), vdev->key_block, G_N_ELEMENTS (vdev->key_block));
 
+        OPENSSL_cleanse (pre_master_secret, pre_master_secret_len);
+
         fpi_ssm_next_state (ssm);
 
         break;
@@ -1208,29 +1315,52 @@ handshake_ssm (FpiSsm *ssm, FpDevice *dev)
 
     case TLS_HANDSHAKE_GENERATE_CERT:
       {
-        g_autoptr(EC_KEY) ecdsa_key = NULL;
-        unsigned char test[0x20];
+        g_autoptr(EVP_PKEY) ecdsa_key = NULL;
+        unsigned char test[VFS_SHA256_DIGEST_SIZE];
         g_autofree unsigned char *cert_verify_signature = NULL;
         g_autofree unsigned char *final = NULL;
-        unsigned int test_len;
+        unsigned int test_len = 0;
         int len;
 
         memcpy (vinit->tls_certificate + 0xce + 4, PRIVKEY, 0x40);
 
-        HASH_Update (tlshd->tls_hash_context, vinit->tls_certificate + 0x09, 0x109);
-        HASH_Update (tlshd->tls_hash_context2, vinit->tls_certificate + 0x09, 0x109);
-
-        HASH_End (tlshd->tls_hash_context, test, &test_len, G_N_ELEMENTS (test));
+        if (!tls_hash_update_both (tlshd, vinit->tls_certificate + 0x09, 0x109) ||
+            !EVP_DigestFinal_ex (tlshd->tls_hash_context, test, &test_len))
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to hash certificate"));
+            break;
+          }
 
         ecdsa_key = load_key (vinit->ecdsa_private_key, TRUE);
-        cert_verify_signature = sign2 (ecdsa_key, test, 0x20);
+        if (!ecdsa_key)
+          {
+            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                              "Impossible to load ECDSA key");
+            fpi_ssm_mark_failed (ssm, error);
+            break;
+          }
+
+        cert_verify_signature = sign2 (ecdsa_key, test, VFS_SHA256_DIGEST_SIZE);
+        if (!cert_verify_signature)
+          {
+            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                              "Failed to sign certificate verify message");
+            fpi_ssm_mark_failed (ssm, error);
+            break;
+          }
+
         memcpy (vinit->tls_certificate + 0x09 + 0x109 + 0x04, cert_verify_signature, VFS_ECDSA_SIGNATURE_SIZE);
 
         // encrypted finished
-        unsigned char handshake_messages[0x20];
-        unsigned int len3 = 0x20;
-        HASH_Update (tlshd->tls_hash_context2, vinit->tls_certificate + 0x09 + 0x109, 0x4c);
-        HASH_End (tlshd->tls_hash_context2, handshake_messages, &len3, 0x20);
+        unsigned char handshake_messages[VFS_SHA256_DIGEST_SIZE];
+        unsigned int len3 = 0;
+
+        if (!EVP_DigestUpdate (tlshd->tls_hash_context2, vinit->tls_certificate + 0x09 + 0x109, 0x4c) ||
+            !EVP_DigestFinal_ex (tlshd->tls_hash_context2, handshake_messages, &len3))
+          {
+            fpi_ssm_mark_failed (ssm, openssl_error_new ("Failed to hash handshake messages"));
+            break;
+          }
 
         unsigned char finished_message[0x10] = { 0x14, 0x00, 0x00, 0x0c, 0 };
         unsigned char client_finished[0x0c];
@@ -1567,7 +1697,6 @@ vfs0090_init (FpiDeviceVfs0090 *vdev)
   FpDevice *dev = FP_DEVICE (vdev);
   GUsbDevice *udev;
   GError *error = NULL;
-  SECStatus secs_status;
   int usb_config;
 
   fp_dbg ("Initializing device");
@@ -1588,18 +1717,16 @@ vfs0090_init (FpiDeviceVfs0090 *vdev)
   if (!usb_operation (g_usb_device_claim_interface (udev, 0, 0, &error), dev, &error))
     return FALSE;
 
-  secs_status = NSS_NoDB_Init (NULL);
-  if (secs_status != SECSuccess)
+  /* OpenSSL 3 initializes itself automatically; this call is only
+   * to make sure error strings are available and init didn't fail. */
+  if (!OPENSSL_init_crypto (OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL))
     {
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                        "could not initialise NSS");
+                                        "could not initialise OpenSSL");
       fp_err ("%s", error->message);
       fpi_device_action_error (dev, error);
       return FALSE;
     }
-
-  OpenSSL_add_all_algorithms ();
-  ERR_load_crypto_strings ();
 
   /* Initialize private structure */
   vdev->buffer = g_malloc (VFS_USB_BUFFER_SIZE);
@@ -3044,9 +3171,9 @@ vfs0090_deinit (FpiDeviceVfs0090 *vdev, GError **error)
 {
   GUsbDevice *udev = fpi_device_get_usb_device (FP_DEVICE (vdev));
 
-  NSS_Shutdown ();
-  ERR_free_strings ();
-  EVP_cleanup ();
+  /* No global crypto cleanup needed: OpenSSL >= 3 deinitializes itself
+   * at process exit, and calling OPENSSL_cleanup() from a library is unsafe. */
+  OPENSSL_cleanse (vdev->key_block, sizeof (vdev->key_block));
 
   g_clear_pointer (&vdev->buffer, g_free);
   vdev->buffer_length = 0;
