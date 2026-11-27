@@ -1773,7 +1773,10 @@ led_blink_callback_with_ssm (FpiUsbTransfer *transfer, FpDevice *dev,
   else
     {
       /* NO need to fail here, it's not a big issue... */
-      fp_err ("LED blinking failed with error %s", error->message);
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        fp_dbg ("LED blinking cancelled");
+      else
+        fp_err ("LED blinking failed with error %s", error->message);
       fpi_ssm_next_state (ssm);
     }
 }
