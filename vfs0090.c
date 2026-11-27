@@ -1783,6 +1783,15 @@ restart_scan_or_deactivate (FpiDeviceVfs0090 *vdev)
 {
   FpDevice *dev = FP_DEVICE (vdev);
 
+  /* A scan SSM that outlived a cancel (e.g. waiting on the cancelled LED
+   * blink) finishes after the device was already deactivated and maybe
+   * closed: don't start a second deactivation on a closed device. */
+  if (!vdev->activated)
+    {
+      fp_dbg ("Scan finished after deactivation, nothing to do");
+      return;
+    }
+
   if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL &&
       vdev->enroll_stage < fp_device_get_nr_enroll_stages (dev))
     start_reactivate_ssm (dev);
