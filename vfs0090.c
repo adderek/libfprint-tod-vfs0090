@@ -2385,7 +2385,9 @@ finger_image_submit (FpDevice         *dev,
   img->flags = FPI_IMAGE_H_FLIPPED;
   memcpy (img->data, imgdown->image, VFS_IMAGE_SIZE * VFS_IMAGE_SIZE);
 
-#ifdef HAVE_PIXMAN
+  /* vfs0090.c doesn't include config.h, so "#ifdef HAVE_PIXMAN" was always
+   * false and the x2 rescale never ran: NBIS got 144x144 -> ~4-11 minutiae,
+   * bozorth3 needs >= 10, hence "score 0/12". Upstream drivers call it directly. */
   if (VFS_IMAGE_RESCALE > 1)
     {
       g_autoptr(FpImage) resized = NULL;
@@ -2393,7 +2395,6 @@ finger_image_submit (FpDevice         *dev,
       resized = fpi_image_resize (img, VFS_IMAGE_RESCALE, VFS_IMAGE_RESCALE);
       g_set_object (&img, resized);
     }
-#endif
 
   minutiae_data = g_new0 (VfsMinutiaeDetection, 1);
   minutiae_data->dev = dev;
