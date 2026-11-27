@@ -2965,6 +2965,10 @@ dev_activate (FpDevice *dev)
   FpiSsm *ssm;
   FpiDeviceAction action = fpi_device_get_current_action (dev);
 
+  /* enroll_stage was never reset: after an aborted/failed enroll the next
+   * one skipped setting FPI_PRINT_NBIS on the template -> enroll-unknown-error */
+  FPI_DEVICE_VFS0090 (dev)->enroll_stage = 0;
+
   if (action == FPI_DEVICE_ACTION_CAPTURE)
     {
       gboolean wait_for_finger;
