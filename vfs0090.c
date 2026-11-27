@@ -2187,14 +2187,26 @@ typedef struct _VfsImageDownload
 
   unsigned char image[VFS_IMAGE_SIZE * VFS_IMAGE_SIZE];
   int           image_size;
+  gboolean      capture_error;
 } VfsImageDownload;
+
+static void start_scan_error_handler_ssm (FpDevice     *dev,
+                                          FpiSsm       *parent_ssm,
+                                          FpDeviceRetry retry);
 
 static void
 finger_image_download_callback (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   VfsImageDownload *imgdown = fpi_ssm_get_data (ssm);
 
-  if (!error)
+  if (!error && imgdown->capture_error)
+    {
+      /* Sensor flagged a bad capture: ask for another touch, same as a
+       * too-short scan, instead of aborting the whole enroll/verify. */
+      fp_warn ("Sensor reported image capture error, asking to retry");
+      start_scan_error_handler_ssm (dev, imgdown->parent_ssm, FP_DEVICE_RETRY_GENERAL);
+    }
+  else if (!error)
     {
       fpi_ssm_mark_completed (imgdown->parent_ssm);
     }
@@ -2446,9 +2458,8 @@ finger_image_download_read_callback (FpiUsbTransfer *transfer, FpDevice *dev,
 
       if (img_reply->image.error)
         {
-          fpi_ssm_mark_failed (ssm,
-                               fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
-                                                         "Image capture failed"));
+          imgdown->capture_error = TRUE;
+          fpi_ssm_mark_completed (ssm);
           return;
         }
 
