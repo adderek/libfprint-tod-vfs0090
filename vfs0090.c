@@ -3330,6 +3330,11 @@ fpi_device_vfs0090_class_init (FpiDeviceVfs0090Class *klass)
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
   dev_class->nr_enroll_stages = 15;
+  /* libfprint's default thermal model (hot after 3 min of activity) aborts a
+   * 15-stage enroll with retries. This is a passive capacitive sensor; keep
+   * a limit, but a realistic one. */
+  dev_class->temp_hot_seconds = 10 * 60;
+  dev_class->temp_cold_seconds = 10 * 60;
   dev_class->probe = dev_probe;
 
   dev_class->open = dev_open;
