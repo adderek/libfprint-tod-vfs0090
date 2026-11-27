@@ -84,6 +84,9 @@ struct _FpiDeviceVfs0090
 
   /* Current action cancellable */
   GCancellable *cancellable;
+
+  /* A command was written but its bulk reply has not been read yet */
+  gboolean       bulk_reply_pending;
 };
 
 G_DEFINE_TYPE (FpiDeviceVfs0090, fpi_device_vfs0090, FP_TYPE_DEVICE)
@@ -291,6 +294,7 @@ async_write_to_usb (FpDevice *dev,
   transfer = fpi_usb_transfer_new (dev);
   fpi_usb_transfer_fill_bulk_full (transfer, EP_OUT,
                                    (guint8 *) data, data_size, NULL);
+  vdev->bulk_reply_pending = TRUE;
 
   g_set_object (&vdev->cancellable, g_cancellable_new ());
   fpi_usb_transfer_submit (transfer, VFS_USB_TIMEOUT,
@@ -314,6 +318,8 @@ async_read_callback (FpiUsbTransfer *transfer, FpDevice *device,
   vdev = FPI_DEVICE_VFS0090 (device);
   vdev->buffer_length = 0;
   g_clear_object (&vdev->cancellable);
+  if (transfer->type == FP_TRANSFER_BULK)
+    vdev->bulk_reply_pending = FALSE;
 
   if (error)
     {
@@ -3014,6 +3020,23 @@ send_deactivate_sequence (FpiDeviceVfs0090 *vdev, FpiSsm *ssm,
 }
 
 static void
+deactivate_drain_callback (FpiUsbTransfer *transfer, FpDevice *dev,
+                           gpointer user_data, GError *error)
+{
+  FpiDeviceVfs0090 *vdev = FPI_DEVICE_VFS0090 (dev);
+
+  /* Reply of the cancelled command (e.g. LED blink after a match) is thrown
+   * away; records carry no sequence number, so the TLS session stays valid. */
+  if (error)
+    fp_dbg ("Nothing to drain: %s", error->message);
+  else
+    fp_dbg ("Drained %d stale reply bytes", (int) transfer->actual_length);
+
+  vdev->bulk_reply_pending = FALSE;
+  fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
 deactivate_ssm (FpiSsm *ssm, FpDevice *dev)
 {
   FpiDeviceVfs0090 *vdev = FPI_DEVICE_VFS0090 (dev);
@@ -3025,7 +3048,30 @@ deactivate_ssm (FpiSsm *ssm, FpDevice *dev)
       g_cancellable_cancel (vdev->cancellable);
       g_clear_object (&vdev->cancellable);
 
-      fpi_ssm_next_state (ssm);
+      /* let the cancelled transfer finish before touching the endpoint again */
+      if (vdev->bulk_reply_pending)
+        fpi_ssm_next_state_delayed (ssm, 50);
+      else
+        fpi_ssm_next_state (ssm);
+      break;
+
+    case DEACTIVATE_STATE_DRAIN:
+      /* A cancelled exchange leaves the sensor holding its reply; it NAKs
+       * the next command until that reply is read -> write timeout. */
+      if (vdev->bulk_reply_pending)
+        {
+          FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
+
+          transfer->ssm = ssm;
+          fpi_usb_transfer_fill_bulk_full (transfer, EP_IN, vdev->buffer,
+                                           VFS_USB_BUFFER_SIZE, NULL);
+          fpi_usb_transfer_submit (transfer, 250, NULL,
+                                   deactivate_drain_callback, NULL);
+        }
+      else
+        {
+          fpi_ssm_next_state (ssm);
+        }
       break;
 
     case DEACTIVATE_STATE_SEQ_1:
